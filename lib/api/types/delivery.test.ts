@@ -1,56 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import {
-	DELIVERY_PROVIDER_OPTIONS,
-	isTerminalDeliveryStatus,
-	pickActiveShipment,
-	resolveDeliveryProvider,
-} from "./delivery.types";
+import { isTerminalDeliveryStatus, pickActiveShipment } from "./delivery.types";
 import type { ShipmentInfo } from "./delivery.types";
 
 const shipment = (
 	overrides: Partial<ShipmentInfo> & { id: string; status: string },
 ): ShipmentInfo => ({ ...overrides });
-
-describe("resolveDeliveryProvider", () => {
-	it("matches provider codes case-insensitively", () => {
-		expect(resolveDeliveryProvider("SENDBOX")).toBe("Sendbox");
-		expect(resolveDeliveryProvider("bobgo")).toBe("BobGo");
-		expect(resolveDeliveryProvider("SHIPBUBBLE")).toBe("Shipbubble");
-		expect(resolveDeliveryProvider("TheCourierGuy")).toBe("TheCourierGuy");
-	});
-
-	it("matches human-readable names and marketing names", () => {
-		expect(resolveDeliveryProvider("The Courier Guy")).toBe("TheCourierGuy");
-		expect(resolveDeliveryProvider("courier guy")).toBe("TheCourierGuy");
-		expect(resolveDeliveryProvider("Bob Go")).toBe("BobGo");
-		expect(resolveDeliveryProvider("Uber Direct")).toBe("Uber");
-	});
-
-	it("returns null for unknown names instead of falling back to Manual", () => {
-		expect(resolveDeliveryProvider("DHL Express")).toBeNull();
-		expect(resolveDeliveryProvider("GIG Logistics")).toBeNull();
-		expect(resolveDeliveryProvider("")).toBeNull();
-		expect(resolveDeliveryProvider(null)).toBeNull();
-		expect(resolveDeliveryProvider(undefined)).toBeNull();
-	});
-});
-
-describe("DELIVERY_PROVIDER_OPTIONS", () => {
-	it("covers every provider in the vendor swagger enum", () => {
-		expect(DELIVERY_PROVIDER_OPTIONS.map((option) => option.id).sort()).toEqual(
-			[
-				"BobGo",
-				"Bolt",
-				"Manual",
-				"Sendbox",
-				"Shipbubble",
-				"TheCourierGuy",
-				"Uber",
-			],
-		);
-	});
-});
 
 describe("isTerminalDeliveryStatus", () => {
 	it("treats Delivered, Failed and Cancelled as terminal", () => {

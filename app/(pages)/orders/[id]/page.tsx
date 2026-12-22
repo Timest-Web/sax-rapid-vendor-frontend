@@ -13,24 +13,23 @@ import {
 	X,
 	AlertTriangle,
 	ChevronDown,
-	Navigation,
-	RefreshCw,
 } from "lucide-react";
 import { useParams, useRouter } from "next/navigation";
 import React, { useState } from "react";
 
 import { FullPageLoader } from "@/components/common/FullPageLoader";
-import { DeliveryModal } from "@/components/delivery/DeliveryModal";
+import { DeliveryCard } from "@/components/delivery/DeliveryCard";
 import { Button } from "@/components/ui/Button";
 import { Dropdown, DropdownItem, DropdownDivider } from "@/components/ui/Dropdown";
 import { ErrorComponent } from "@/components/ui/ErrorComponent";
 import * as deliveryService from "@/lib/api/services/delivery";
 import * as ordersService from "@/lib/api/services/orders";
-import { OrderStatus } from "@/lib/api/types/orders.types";
+import { OrderStatus, PaymentStatus } from "@/lib/api/types/orders.types";
 import { useAuth } from "@/lib/context/AuthContext";
 import { useToast } from "@/lib/context/ToastContext";
 import { useCurrency } from "@/lib/hooks/useCurrency";
-import { formatDate, formatDateTime } from "@/lib/utils/date";
+import { formatDate } from "@/lib/utils/date";
+import { isActiveDelivery, isClosedOrder, isLegacyShipment } from "@/lib/utils/delivery";
 import { getErrorMessage } from "@/lib/utils/errors";
 import { downloadInvoicePdf } from "@/lib/utils/invoice";
 import { formatVariationDetails } from "@/lib/utils/product";
@@ -53,14 +52,6 @@ function getStatusIcon(status: OrderStatus) {
 	}
 }
 
-function getDeliveryStatusColor(status: string): string {
-	if (status === "Delivered") return "bg-green-50 text-green-600";
-	if (status === "Failed" || status === "Cancelled") return "bg-red-50 text-red-500";
-	if (["InTransit", "PickedUp", "RiderAssigned"].includes(status))
-		return "bg-gold/10 text-gold";
-	return "bg-gray-100 text-gray-500";
-}
-
 const VALID_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 	[OrderStatus.Pending]: [OrderStatus.Confirmed, OrderStatus.Cancelled],
 	[OrderStatus.Confirmed]: [OrderStatus.Processing, OrderStatus.Cancelled],
@@ -76,6 +67,14 @@ const VALID_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 	[OrderStatus.Dispute]: [OrderStatus.OnHold, OrderStatus.Refunded],
 };
 
+// For Sax Rapid deliveries these follow the rider, so vendors don't set them.
+const RIDER_CONTROLLED_STATUSES: OrderStatus[] = [
+	OrderStatus.Shipped,
+	OrderStatus.Delivered,
+];
+
+const DELIVERY_POLL_MS = 20_000;
+
 export default function OrderDetailsPage() {
 	const params = useParams();
 	const orderId = params.id as string;
@@ -85,7 +84,6 @@ export default function OrderDetailsPage() {
 	const { currency: activeCurrency } = useCurrency();
 
 	const [updating, setUpdating] = useState(false);
-	const [isDeliveryModalOpen, setIsDeliveryModalOpen] = useState(false);
 	const queryClient = useQueryClient();
 
 	const {
@@ -108,27 +106,24 @@ export default function OrderDetailsPage() {
 		queryFn: () => deliveryService.getDeliveryStatus(orderId),
 		enabled: !!orderId && isAuthenticated,
 		retry: false,
+		// Keep checking while a delivery is under way, or while one is being
+		// created for an order that has just been paid.
+		refetchInterval: (query) => {
+			const current = query.state.data;
+			const waiting = current
+				? isActiveDelivery(current.status) && !isLegacyShipment(current)
+				: order?.paymentStatus === PaymentStatus.Paid && !isClosedOrder(order.status);
+			return waiting ? DELIVERY_POLL_MS : false;
+		},
 	});
 
 	const deliveryMissing =
 		deliveryStatusError != null &&
 		(deliveryStatusError as { response?: { status?: number } })?.response
 			?.status === 404;
-	const deliveryId = deliveryService.normalizeDeliveryId(deliveryStatus);
-	const canDispatch = order?.status === OrderStatus.Shipped;
-	const canManageDelivery = canDispatch || !!deliveryId;
-
-	const trackingCode = deliveryStatus?.trackingCode || null;
-	const providerCode =
-		deliveryStatus?.providerCode || deliveryStatus?.provider || null;
-
-	const { data: tracking, isLoading: loadingTracking } = useQuery({
-		queryKey: ["delivery-tracking", providerCode, trackingCode],
-		queryFn: () =>
-			deliveryService.trackShipment(providerCode as string, trackingCode as string),
-		enabled: !!providerCode && !!trackingCode && isAuthenticated,
-		retry: false,
-	});
+	const riderControlsStatus =
+		loadingDeliveryStatus ||
+		(!!deliveryStatus && !isLegacyShipment(deliveryStatus));
 
 	const handleUpdateStatus = async (newStatus: OrderStatus) => {
 		try {
@@ -221,55 +216,53 @@ export default function OrderDetailsPage() {
 			</div>
 
 			{(() => {
-				const available = VALID_TRANSITIONS[order.status];
-				if (available.length === 0 && !canManageDelivery) return null;
+				const available = VALID_TRANSITIONS[order.status].filter(
+					(s) => !(riderControlsStatus && RIDER_CONTROLLED_STATUSES.includes(s)),
+				);
+				if (available.length === 0) return null;
 				return (
 					<div className="flex flex-wrap items-center justify-end gap-3">
-						{available.length > 0 && (
-							<Dropdown
-								trigger={
-									<Button variant="primary" size="sm" className="rounded-full px-5 text-xs font-bold">
-										Update Status <ChevronDown size={14} />
-									</Button>
-								}
-							>
-								<div className="px-4 py-2 text-[9px] font-black uppercase tracking-widest text-gray-400">
-									Update Status
-								</div>
-								<DropdownDivider />
-								{available.map((s) => (
-									<DropdownItem
-										key={s}
-										onClick={() => handleUpdateStatus(s)}
-										disabled={updating}
-										icon={getStatusIcon(s)}
-										variant={
-											[OrderStatus.Cancelled].includes(s)
-												? "danger"
-												: [OrderStatus.OnHold, OrderStatus.Dispute, OrderStatus.Disputed].includes(s)
-													? "warning"
-													: "default"
-										}
-									>
-										{s}
-									</DropdownItem>
-								))}
-							</Dropdown>
-						)}
-						{canManageDelivery && (
-							<Button
-								variant="black"
-								size="sm"
-								onClick={() => setIsDeliveryModalOpen(true)}
-								className="rounded-full px-5 text-xs font-bold"
-							>
-								<Truck size={14} className="mr-1" />
-								{deliveryId ? "Manage Delivery" : "Request Delivery"}
-							</Button>
-						)}
+						<Dropdown
+							trigger={
+								<Button variant="primary" size="sm" className="rounded-full px-5 text-xs font-bold">
+									Update Status <ChevronDown size={14} />
+								</Button>
+							}
+						>
+							<div className="px-4 py-2 text-[9px] font-black uppercase tracking-widest text-gray-400">
+								Update Status
+							</div>
+							<DropdownDivider />
+							{available.map((s) => (
+								<DropdownItem
+									key={s}
+									onClick={() => handleUpdateStatus(s)}
+									disabled={updating}
+									icon={getStatusIcon(s)}
+									variant={
+										[OrderStatus.Cancelled].includes(s)
+											? "danger"
+											: [OrderStatus.OnHold, OrderStatus.Dispute, OrderStatus.Disputed].includes(s)
+												? "warning"
+												: "default"
+									}
+								>
+									{s}
+								</DropdownItem>
+							))}
+						</Dropdown>
 					</div>
 				);
 			})()}
+
+			<DeliveryCard
+				order={order}
+				delivery={deliveryStatus ?? null}
+				loading={loadingDeliveryStatus}
+				loadError={deliveryStatusError != null && !deliveryMissing}
+				currency={activeCurrency}
+				onRefresh={() => refetchDeliveryStatus()}
+			/>
 
 			{/* Progress Tracker */}
 			<div className="bg-white border border-gray-100 rounded p-8 sm:p-10 overflow-hidden">
@@ -541,193 +534,8 @@ export default function OrderDetailsPage() {
 							)}
 						</div>
 					</div>
-
-					{/* Delivery & Tracking */}
-					<div className="bg-white border border-gray-100 rounded p-6 space-y-6">
-						<div className="flex items-center gap-3 text-gold">
-							<Truck size={16} />
-							<h4 className="text-sm font-bold text-black">Delivery & Tracking</h4>
-						</div>
-						{loadingDeliveryStatus ? (
-							<div className="space-y-3 animate-pulse">
-								<div className="h-4 bg-gray-50 rounded" />
-								<div className="h-4 bg-gray-50 rounded w-2/3" />
-								<div className="h-4 bg-gray-50 rounded w-1/2" />
-							</div>
-						) : deliveryStatusError && !deliveryMissing ? (
-							<div className="py-6 text-center flex flex-col items-center gap-3 bg-red-50/10 rounded">
-								<AlertTriangle size={20} className="text-red-500" />
-								<p className="text-xs font-bold text-red-500">
-									Failed to load delivery info
-								</p>
-								<Button
-									variant="ghost"
-									size="sm"
-									onClick={() => refetchDeliveryStatus()}
-									className="text-red-600 hover:bg-red-100 text-[10px] font-black uppercase tracking-widest"
-								>
-									<RefreshCw size={12} className="mr-2" />
-									Retry
-								</Button>
-							</div>
-						) : deliveryStatus ? (
-							<div className="space-y-4">
-								<div className="flex items-center justify-between gap-3">
-									<span className="text-[12px] font-bold text-gray-400 shrink-0">Status</span>
-									<span className={`text-[9px] font-black uppercase tracking-widest px-2.5 py-1 rounded-full ${getDeliveryStatusColor(deliveryStatus.status || "")}`}>
-										{deliveryStatus.status || "Unknown"}
-									</span>
-								</div>
-								{(deliveryStatus.providerDisplayName || deliveryStatus.provider || deliveryStatus.providerCode) && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Provider</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{deliveryStatus.providerDisplayName || deliveryStatus.provider || deliveryStatus.providerCode}
-										</span>
-									</div>
-								)}
-								{(deliveryStatus.serviceName || deliveryStatus.serviceType) && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Service</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{deliveryStatus.serviceName || deliveryStatus.serviceType}
-										</span>
-									</div>
-								)}
-								{deliveryStatus.riderName && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Rider</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{deliveryStatus.riderName}
-											{deliveryStatus.riderPhone && (
-												<a href={`tel:${deliveryStatus.riderPhone}`} className="block text-[11px] font-bold text-gold hover:underline mt-0.5">
-													{deliveryStatus.riderPhone}
-												</a>
-											)}
-										</span>
-									</div>
-								)}
-								{typeof deliveryStatus.estimatedCost === "number" && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Delivery Cost</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{formatCurrency(deliveryStatus.estimatedCost, deliveryStatus.currency || activeCurrency)}
-										</span>
-									</div>
-								)}
-								{deliveryStatus.estimatedDeliveryAt && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Est. Delivery</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{formatDateTime(deliveryStatus.estimatedDeliveryAt)}
-										</span>
-									</div>
-								)}
-								{deliveryStatus.pickedUpAt && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Picked Up</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{formatDateTime(deliveryStatus.pickedUpAt)}
-										</span>
-									</div>
-								)}
-								{deliveryStatus.deliveredAt && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Delivered</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{formatDateTime(deliveryStatus.deliveredAt)}
-										</span>
-									</div>
-								)}
-								{(deliveryStatus.isBooked || deliveryStatus.isQueued) && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Booking</span>
-										<span className="flex flex-wrap gap-1.5 justify-end">
-											{deliveryStatus.isBooked && (
-												<span className="text-[8px] font-black uppercase tracking-widest px-2 py-1 rounded-full bg-green-50 text-green-600">Booked</span>
-											)}
-											{deliveryStatus.isQueued && (
-												<span className="text-[8px] font-black uppercase tracking-widest px-2 py-1 rounded-full bg-gold/10 text-gold">Queued</span>
-											)}
-										</span>
-									</div>
-								)}
-								{trackingCode && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Tracking Code</span>
-										<span className="text-[12px] font-black text-black tracking-tight text-right min-w-0 break-all">
-											{trackingCode}
-										</span>
-									</div>
-								)}
-								{trackingCode && providerCode && (
-									<div className="pt-4 border-t border-gray-50 space-y-2">
-										<span className="text-[9px] font-black text-gray-400 uppercase tracking-widest flex items-center gap-1.5">
-											<Navigation size={10} className="text-gold" />
-											Live Tracking
-										</span>
-										{loadingTracking ? (
-											<div className="h-4 bg-gray-50 rounded animate-pulse" />
-										) : tracking ? (
-											<div className="space-y-2">
-												{tracking.status && (
-													<p className="text-[11px] font-black text-black tracking-tight">
-														{tracking.status}
-													</p>
-												)}
-												{(tracking.location || tracking.currentLocation) && (
-													<p className="text-[11px] font-bold text-gray-500">
-														{tracking.location || tracking.currentLocation}
-													</p>
-												)}
-												{(tracking.updatedAt || tracking.lastUpdate) && (
-													<p className="text-[10px] font-bold text-gray-400">
-														{tracking.updatedAt || tracking.lastUpdate}
-													</p>
-												)}
-								{!!deliveryStatus.shipments && deliveryStatus.shipments.length > 1 && (
-									<div className="flex items-center justify-between gap-3">
-										<span className="text-[12px] font-bold text-gray-400 shrink-0">Shipments</span>
-										<span className="text-[12px] font-bold text-black text-right min-w-0">
-											{deliveryStatus.shipments.length} on this order
-										</span>
-									</div>
-								)}
-								{deliveryStatus.legacyDelivery && deliveryStatus.legacyDelivery.id !== deliveryStatus.id && (
-									<div className="pt-3 border-t border-gray-50 space-y-1">
-										<span className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Earlier delivery request</span>
-										<p className="text-[11px] font-bold text-gray-500">
-											{deliveryStatus.legacyDelivery.provider || deliveryStatus.legacyDelivery.providerCode || "Unknown provider"}
-											 — {deliveryStatus.legacyDelivery.status || "Unknown"}
-											{deliveryStatus.legacyDelivery.createdAt && ` · ${formatDate(deliveryStatus.legacyDelivery.createdAt)}`}
-										</p>
-									</div>
-								)}
-							</div>
-										) : (
-											<p className="text-[11px] font-bold text-gray-400">
-												Tracking details unavailable
-											</p>
-										)}
-									</div>
-								)}
-							</div>
-						) : (
-							<p className="text-[11px] font-bold text-gray-400">
-								No delivery requested yet — use Manage Delivery above to request one.
-							</p>
-						)}
-					</div>
 				</div>
 			</div>
-
-			<DeliveryModal
-				isOpen={isDeliveryModalOpen}
-				onClose={() => setIsDeliveryModalOpen(false)}
-				orderId={orderId}
-				delivery={deliveryStatus ?? null}
-				onChanged={() => refetchDeliveryStatus()}
-			/>
 		</div>
 	);
 }

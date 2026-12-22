@@ -48,6 +48,7 @@ const typeConfig: Record<string, { icon: React.ElementType; color: string }> = {
 };
 
 const notificationRouteMap: Record<string, (id?: string | null) => string> = {
+  Order: (id) => (id ? `/orders/${id}` : "/orders"),
   Product: (id) => `/products/${id}`,
   Payment: () => "/wallet",
   Conversation: () => "/messages",
@@ -218,7 +219,10 @@ export default function NotificationsPage() {
             {notifications?.length > 0 ? (
               <div className="divide-y divide-gray-50">
                 {notifications.map((item) => {
-                  const Config = typeConfig[item.type] || typeConfig.System;
+                  const Config =
+                    typeConfig[item.type] ||
+                    typeConfig[item.referenceType ?? ""] ||
+                    typeConfig.System;
                   return (
                     <div
                       key={item.id}
