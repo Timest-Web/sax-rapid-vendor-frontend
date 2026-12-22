@@ -1,9 +1,16 @@
-/** Turns coordinates into an address with the Google Maps JavaScript Geocoder. */
-
-// Use the same key variable that GoogleAddressAutocomplete uses.
-const MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
+/**
+ * Turns the device's coordinates into an area, city and state.
+ *
+ * Uses BigDataCloud's free client-side API: no key, account or card. Its fair
+ * use rules: call it from the browser only (never from a server or API route)
+ * and only with the device's current location, not stored coordinates.
+ * https://www.bigdatacloud.com/docs/api/free-reverse-geocode-to-city-api
+ */
+const ENDPOINT = "https://api.bigdatacloud.net/data/reverse-geocode-client";
+const TIMEOUT_MS = 15_000;
 
 export interface ReverseGeocodedAddress {
+  /** Area-level address, e.g. "Allen, Ikeja, Lagos, Nigeria". No street. */
   address: string;
   city: string;
   state: string;
@@ -11,99 +18,48 @@ export interface ReverseGeocodedAddress {
   countryCode: string;
 }
 
-interface AddressComponent {
-  long_name: string;
-  short_name: string;
-  types: string[];
-}
-interface GeocoderResult {
-  formatted_address: string;
-  types: string[];
-  address_components: AddressComponent[];
-}
-interface GeocoderLibrary {
-  Geocoder: new () => {
-    geocode(request: {
-      location: { lat: number; lng: number };
-    }): Promise<{ results: GeocoderResult[] }>;
-  };
-}
-interface MapsWindow {
-  google?: {
-    maps?: Partial<GeocoderLibrary> & {
-      importLibrary?: (name: string) => Promise<unknown>;
-    };
-  };
-  __onboardingMapsReady?: () => void;
-}
-
-const mapsWindow = () => window as unknown as MapsWindow;
-
-let scriptPromise: Promise<void> | null = null;
-
-function loadMapsScript(): Promise<void> {
-  if (mapsWindow().google?.maps) return Promise.resolve();
-  if (!MAPS_API_KEY) {
-    return Promise.reject(new Error("Google Maps API key is not configured"));
-  }
-  scriptPromise ??= new Promise<void>((resolve, reject) => {
-    mapsWindow().__onboardingMapsReady = () => resolve();
-    const script = document.createElement("script");
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(MAPS_API_KEY)}&loading=async&callback=__onboardingMapsReady`;
-    script.async = true;
-    script.onerror = () => {
-      script.remove();
-      scriptPromise = null; // let the next attempt retry
-      reject(new Error("Google Maps failed to load"));
-    };
-    document.head.appendChild(script);
-  });
-  return scriptPromise;
-}
-
-async function getGeocoder() {
-  await loadMapsScript();
-  const maps = mapsWindow().google?.maps;
-  if (maps?.importLibrary) {
-    const lib = (await maps.importLibrary("geocoding")) as GeocoderLibrary;
-    return new lib.Geocoder();
-  }
-  if (maps?.Geocoder) return new maps.Geocoder();
-  throw new Error("Google Maps Geocoder is unavailable");
+interface BigDataCloudResponse {
+  locality?: string;
+  city?: string;
+  principalSubdivision?: string;
+  countryName?: string;
+  countryCode?: string;
 }
 
 export async function reverseGeocode(
   lat: number,
   lng: number,
 ): Promise<ReverseGeocodedAddress> {
-  const geocoder = await getGeocoder();
-  const { results } = await geocoder.geocode({ location: { lat, lng } });
+  const query = new URLSearchParams({
+    latitude: String(lat),
+    longitude: String(lng),
+    localityLanguage: "en",
+  });
 
-  // Results run from most to least specific, so the first match wins.
-  const components = results.flatMap((r) => r.address_components);
-  const find = (...types: string[]) => {
-    for (const type of types) {
-      const match = components.find((c) => c.types.includes(type));
-      if (match) return match;
-    }
-    return undefined;
-  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  let data: BigDataCloudResponse;
+  try {
+    const res = await fetch(`${ENDPOINT}?${query}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Address lookup returned HTTP ${res.status}`);
+    data = (await res.json()) as BigDataCloudResponse;
+  } finally {
+    clearTimeout(timer);
+  }
 
-  // Prefer a street address over a bare plus code such as "JC2X+8Q Ikeja".
-  const best =
-    results.find((r) => !r.types.includes("plus_code")) ?? results[0];
-  const state = find("administrative_area_level_1")?.long_name ?? "";
+  const countryCode = data.countryCode?.toUpperCase() ?? "";
+  const subdivision = data.principalSubdivision?.trim() ?? "";
+  // "Lagos State" -> "Lagos". Nigeria only: South Africa has a "Free State".
+  const state =
+    countryCode === "NG" ? subdivision.replace(/ State$/i, "") : subdivision;
+  const locality = data.locality?.trim() ?? "";
+  const city = data.city?.trim() || locality || state;
 
-  return {
-    address: best?.formatted_address ?? "",
-    city:
-      find(
-        "locality",
-        "postal_town",
-        "sublocality",
-        "administrative_area_level_2",
-      )?.long_name ?? state,
-    state,
-    countryCode: find("country")?.short_name ?? "",
-  };
+  // Join the parts, skipping blanks and repeats such as "Lagos, Lagos".
+  const parts = [locality, city, state, data.countryName?.trim() ?? ""];
+  const address = [...new Set(parts.filter(Boolean))].join(", ");
+
+  return { address, city, state, countryCode };
 }
