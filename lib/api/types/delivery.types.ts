@@ -1,23 +1,3 @@
-/**
- * Delivery providers — single source of truth.
- * Must stay in sync with the vendor swagger `DeliveryProvider` enum.
- */
-export const DELIVERY_PROVIDER_OPTIONS = [
-	{ id: "Sendbox", label: "Sendbox", keywords: ["sendbox"] },
-	{
-		id: "TheCourierGuy",
-		label: "The Courier Guy",
-		keywords: ["thecourierguy", "courierguy", "courier"],
-	},
-	{ id: "Shipbubble", label: "Shipbubble", keywords: ["shipbubble"] },
-	{ id: "BobGo", label: "Bob Go", keywords: ["bobgo"] },
-	{ id: "Uber", label: "Uber", keywords: ["uber"] },
-	{ id: "Bolt", label: "Bolt", keywords: ["bolt"] },
-	{ id: "Manual", label: "Manual", keywords: ["manual"] },
-] as const;
-
-export type DeliveryProvider = (typeof DELIVERY_PROVIDER_OPTIONS)[number]["id"];
-
 export type DeliveryStatus =
 	| "Pending"
 	| "Requested"
@@ -50,6 +30,8 @@ export interface ShipmentInfo {
 	vendorId?: string | null;
 	isQueued?: boolean;
 	isBooked?: boolean;
+	/** Raw Sax Rapid state, e.g. "NO_DRIVER". */
+	providerStatus?: string | null;
 }
 
 /** Raw payload of GET /api/Delivery/{orderId}/status. */
@@ -90,31 +72,75 @@ export function pickActiveShipment(
 	return legacy ?? null;
 }
 
-/** Case/space-insensitive comparison key for provider names and codes. */
-export function normalizeProviderKey(value: string): string {
-	return value.toLowerCase().replace(/[\s_\-.]+/g, "");
+// ─── Sax Rapid ────────────────────────────────────────────────────────────────
+
+/** POST /api/Delivery/{orderId}/ready */
+export interface ReadyForPickupResponse {
+	orderId?: string | null;
+	shipmentId?: string | null;
+	/** False when Sax Rapid couldn't be reached; the search then starts by itself. */
+	dispatchStarted: boolean;
+	status?: string | null;
+	message?: string | null;
 }
 
-/**
- * Maps a provider name or code (e.g. "The Courier Guy", "SENDBOX",
- * "shipbubble") to a known DeliveryProvider.
- * Returns null for anything unrecognized — callers must NOT fall back to
- * "Manual", or a wrong provider gets booked silently.
- */
-export function resolveDeliveryProvider(
-	nameOrCode: string | null | undefined,
-): DeliveryProvider | null {
-	if (!nameOrCode) return null;
-	const key = normalizeProviderKey(nameOrCode);
-	if (!key) return null;
+export interface TrackingArrival {
+	/** "estimate" before pickup, "live" once it follows the rider. */
+	source?: string | null;
+	label?: string | null;
+	minMinutes?: number | null;
+	maxMinutes?: number | null;
+}
 
-	for (const option of DELIVERY_PROVIDER_OPTIONS) {
-		if (key === normalizeProviderKey(option.id)) return option.id;
-	}
-	for (const option of DELIVERY_PROVIDER_OPTIONS) {
-		if (option.keywords.some((keyword) => key.includes(normalizeProviderKey(keyword)))) {
-			return option.id;
-		}
-	}
-	return null;
+export interface TrackingDriver {
+	name?: string | null;
+	vehicleType?: string | null;
+	plate?: string | null;
+}
+
+export interface TrackingLocation {
+	latitude: number;
+	longitude: number;
+}
+
+export interface TrackingShipment {
+	shipmentId?: string | null;
+	status?: string | null;
+	providerStatus?: string | null;
+	isLive?: boolean;
+	arrival?: TrackingArrival | null;
+	driver?: TrackingDriver | null;
+	location?: TrackingLocation | null;
+	/** The rider's position is old. */
+	stale?: boolean;
+}
+
+/** GET /api/Delivery/{orderId}/tracking */
+export interface DeliveryTrackingResponse {
+	orderId?: string | null;
+	shipments?: TrackingShipment[] | null;
+}
+
+export interface RiderChatMessage {
+	id: string;
+	from: "rider" | "seller";
+	text: string;
+	createdAt: string;
+	readByRider?: boolean;
+}
+
+/** GET /api/Delivery/{orderId}/chat */
+export interface RiderChatResponse {
+	orderId?: string | null;
+	shipmentId?: string | null;
+	canSend: boolean;
+	messages: RiderChatMessage[];
+}
+
+/** POST /api/Delivery/{orderId}/chat */
+export interface SendRiderMessageRequest {
+	/** 1–800 characters. */
+	text: string;
+	/** One id per press of send; reuse it when retrying the same message. */
+	clientMessageId: string;
 }

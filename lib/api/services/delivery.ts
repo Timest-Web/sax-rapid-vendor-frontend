@@ -2,10 +2,13 @@ import apiClient from "../apiClient";
 import type { ApiResponse } from "../types/auth.types";
 import {
   pickActiveShipment,
-  type DeliveryProvider,
-  type DeliveryStatus,
   type DeliveryStatusResponse,
+  type DeliveryTrackingResponse,
+  type ReadyForPickupResponse,
+  type RiderChatResponse,
+  type SendRiderMessageRequest,
   type ShipmentInfo,
+  type TrackingShipment,
 } from "../types/delivery.types";
 
 const BASE = "/Delivery";
@@ -19,35 +22,6 @@ export interface DeliveryStatusInfo extends ShipmentInfo {
   orderId?: string | null;
   shipments?: ShipmentInfo[];
   legacyDelivery?: ShipmentInfo | null;
-}
-
-export interface DeliveryTrackingInfo {
-  status?: string | null;
-  location?: string | null;
-  currentLocation?: string | null;
-  updatedAt?: string | null;
-  lastUpdate?: string | null;
-  estimatedDelivery?: string | null;
-}
-
-export function normalizeDeliveryId(
-  status: DeliveryStatusInfo | null | undefined,
-): string | null {
-  if (!status) return null;
-  return status.id || status.deliveryId || null;
-}
-
-/**
- * POST /api/Delivery/{orderId}/request
- * Request a delivery for an order using a provider
- */
-export async function requestDelivery(
-  orderId: string,
-  provider: DeliveryProvider
-): Promise<void> {
-  await apiClient.post(`${BASE}/${orderId}/request`, null, {
-    params: { provider },
-  });
 }
 
 /**
@@ -89,39 +63,54 @@ export async function getDeliveryStatus(
 }
 
 /**
- * PATCH /api/Delivery/{deliveryId}/status
- * Update delivery status (Vendor/Admin only)
+ * POST /api/Delivery/{orderId}/ready
+ * Tells Sax Rapid the order is packed, so it starts looking for a rider.
  */
-export async function updateDeliveryStatus(
-  deliveryId: string,
-  status: DeliveryStatus,
-  trackingCode?: string
-): Promise<void> {
-  await apiClient.patch(`${BASE}/${deliveryId}/status`, null, {
-    params: { status, trackingCode },
-  });
-}
-
-/**
- * DELETE /api/Delivery/{deliveryId}
- * Cancel a delivery request (Vendor/Admin only)
- */
-export async function cancelDelivery(deliveryId: string): Promise<void> {
-  await apiClient.delete(`${BASE}/${deliveryId}`);
-}
-
-/**
- * GET /api/Delivery/track/{providerCode}/{trackingCode}
- * Live tracking information for a shipment
- */
-export async function trackShipment(
-  providerCode: string,
-  trackingCode: string,
-): Promise<DeliveryTrackingInfo | null> {
-  const response = await apiClient.get<ApiResponse<unknown>>(
-    `${BASE}/track/${providerCode}/${trackingCode}`,
+export async function markReadyForPickup(
+  orderId: string,
+): Promise<ReadyForPickupResponse> {
+  const response = await apiClient.post<ApiResponse<ReadyForPickupResponse>>(
+    `${BASE}/${orderId}/ready`,
   );
-  const raw = response.data.data;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  return raw as DeliveryTrackingInfo;
+  return response.data.data;
+}
+
+/**
+ * GET /api/Delivery/{orderId}/tracking
+ * Live arrival time, rider and position. A vendor sees only their own shipments.
+ */
+export async function getDeliveryTracking(
+  orderId: string,
+): Promise<TrackingShipment[]> {
+  const response = await apiClient.get<ApiResponse<DeliveryTrackingResponse>>(
+    `${BASE}/${orderId}/tracking`,
+  );
+  return response.data.data?.shipments ?? [];
+}
+
+/**
+ * GET /api/Delivery/{orderId}/chat
+ * Messages between this vendor and their rider.
+ */
+export async function getRiderChat(orderId: string): Promise<RiderChatResponse> {
+  const response = await apiClient.get<ApiResponse<RiderChatResponse>>(
+    `${BASE}/${orderId}/chat`,
+  );
+  const chat = response.data.data;
+  return {
+    ...chat,
+    canSend: chat?.canSend ?? false,
+    messages: chat?.messages ?? [],
+  };
+}
+
+/**
+ * POST /api/Delivery/{orderId}/chat
+ * Sends a message to the rider.
+ */
+export async function sendRiderMessage(
+  orderId: string,
+  request: SendRiderMessageRequest,
+): Promise<void> {
+  await apiClient.post(`${BASE}/${orderId}/chat`, request);
 }
