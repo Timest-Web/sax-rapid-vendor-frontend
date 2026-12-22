@@ -18,7 +18,12 @@ import {
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState, useEffect, useRef } from "react";
-import { useForm, useWatch, Controller } from "react-hook-form";
+import {
+  useForm,
+  useWatch,
+  Controller,
+  type FieldErrors,
+} from "react-hook-form";
 
 import { AuthPageContainer } from "@/components/auth/AuthPageContainer";
 import { Button } from "@/components/ui/Button";
@@ -109,6 +114,33 @@ const accountTypes = [
   },
 ];
 
+// Which step each field belongs to, so a failed submit can go back to it.
+// Fields missing here come from the account and can't be edited on this page.
+const FIELD_STEP: Partial<Record<keyof OnboardingFormValues, number>> = {
+  accountType: 1,
+  shopName: 2,
+  companyName: 2,
+  businessRegNumber: 2,
+  description: 2,
+  address: 3,
+  suite: 3,
+  city: 3,
+  state: 3,
+  idType: 4,
+  idFile: 4,
+  bizFile: 4,
+  agreedToTerms: 5,
+};
+
+const ACCOUNT_FIELD_LABELS: Partial<
+  Record<keyof OnboardingFormValues, string>
+> = {
+  firstName: "first name",
+  lastName: "last name",
+  country: "country",
+  phone: "phone number",
+};
+
 export default function OnboardingPage() {
   const router = useRouter();
   const { user } = useAuth();
@@ -162,8 +194,12 @@ export default function OnboardingPage() {
   const formValues = useWatch({ control });
   const { firstName, accountType, agreedToTerms } = formValues;
 
+  // Fill the form once. The user object can be refreshed mid-onboarding, and
+  // resetting again would wipe what the vendor has already entered.
+  const formInitialised = useRef(false);
   useEffect(() => {
-    if (user) {
+    if (user && !formInitialised.current) {
+      formInitialised.current = true;
       reset({
         firstName: user.firstName || "",
         lastName: user.lastName || "",
@@ -381,6 +417,41 @@ export default function OnboardingPage() {
     }
   };
 
+  // Without this, a failed validation on the last step would do nothing at all.
+  const onInvalid = (invalid: FieldErrors<OnboardingFormValues>) => {
+    const fields = Object.keys(invalid) as (keyof OnboardingFormValues)[];
+    console.error("Onboarding validation failed:", fields.join(", "));
+
+    const accountFields = fields.filter((f) => FIELD_STEP[f] === undefined);
+    if (accountFields.length > 0) {
+      const names = accountFields.map((f) => ACCOUNT_FIELD_LABELS[f] ?? f);
+      toast(
+        "Account Details Needed",
+        `Your account has a missing or invalid ${names.join(", ")}. Update your account details, then finish setup.`,
+        "error",
+      );
+      return;
+    }
+
+    const [first] = [...fields].sort(
+      (a, b) => (FIELD_STEP[a] ?? 0) - (FIELD_STEP[b] ?? 0),
+    );
+    if (!first) return;
+    const message = invalid[first]?.message;
+    toast(
+      "Check Your Details",
+      typeof message === "string" && message
+        ? message
+        : "Something on this step needs fixing before you can finish.",
+      "error",
+    );
+    const target = FIELD_STEP[first] ?? step;
+    if (target < step) {
+      setDirection(-1);
+      setStep(target);
+    }
+  };
+
   const currentStepData = STEPS[step];
   const addressError =
     errors.address?.message ?? errors.city?.message ?? errors.state?.message;
@@ -429,7 +500,9 @@ export default function OnboardingPage() {
               loading={loading}
               disabled={loading}
               onClick={
-                step === STEPS.length - 1 ? handleSubmit(onSubmit) : next
+                step === STEPS.length - 1
+                  ? handleSubmit(onSubmit, onInvalid)
+                  : next
               }
               className="px-6 py-3 text-[10px] uppercase font-black tracking-widest"
             >
@@ -454,7 +527,15 @@ export default function OnboardingPage() {
       </div>
 
       <form
-        onSubmit={handleSubmit(onSubmit)}
+        onSubmit={(e) => {
+          e.preventDefault();
+          // Enter key: earlier steps only check their own fields.
+          if (step === STEPS.length - 1) {
+            void handleSubmit(onSubmit, onInvalid)();
+          } else {
+            void next();
+          }
+        }}
         className="space-y-8 lg:space-y-12"
       >
         <AnimatePresence mode="wait" custom={direction}>
