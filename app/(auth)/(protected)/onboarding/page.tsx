@@ -16,13 +16,11 @@ import {
   User,
   Building2,
 } from "lucide-react";
-// TEMP-DISABLED with location picker (see below): import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useForm, useWatch, Controller } from "react-hook-form";
 
 import { AuthPageContainer } from "@/components/auth/AuthPageContainer";
-import { GoogleAddressAutocomplete } from "@/components/onboarding/GoogleAddressAutocomplete";
 import { Button } from "@/components/ui/Button";
 import { FileUpload } from "@/components/ui/FileUpload";
 import { Input } from "@/components/ui/Input";
@@ -38,14 +36,12 @@ import { useAuth } from "@/lib/context/AuthContext";
 import { useToast } from "@/lib/context/ToastContext";
 import { onboardingSchema, OnboardingFormValues } from "@/lib/schemas/auth";
 import { getCountryByPhoneCode, resolveCountry } from "@/lib/utils/countries";
+import {
+  captureDeviceLocation,
+  LocationError,
+} from "@/lib/utils/deviceLocation";
 import { formatAccuracy, formatCoords } from "@/lib/utils/geo";
-
-/* TEMP-DISABLED: location picker gated off pending geolocation fix — restore to re-enable
-const LocationPicker = dynamic(
-  () => import("@/components/ui/LocationPicker").then((m) => m.LocationPicker),
-  { ssr: false },
-);
-*/
+import { reverseGeocode } from "@/lib/utils/reverseGeocode";
 
 const STEPS = [
   {
@@ -69,7 +65,7 @@ const STEPS = [
   {
     title: "Address",
     heading: "Your location.",
-    subheading: "Where are you located?",
+    subheading: "Share your location from your device.",
     icon: MapPin,
   },
   {
@@ -120,75 +116,14 @@ export default function OnboardingPage() {
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(false);
   const [direction, setDirection] = useState<1 | -1>(1);
-  // TEMP-DISABLED: location picker gated off pending geolocation fix
-  // const [locationPickerOpen, setLocationPickerOpen] = useState(false);
   const [storeLat, setStoreLat] = useState<number | undefined>(undefined);
   const [storeLng, setStoreLng] = useState<number | undefined>(undefined);
   const [storeAccuracy, setStoreAccuracy] = useState<number | null>(null);
   const [locationError, setLocationError] = useState<string | null>(null);
-  // const [requestingLocation, setRequestingLocation] = useState(false);
+  const [requestingLocation, setRequestingLocation] = useState(false);
+  const locationRequest = useRef<AbortController | null>(null);
 
-  // const hasPin = storeLat !== undefined && storeLng !== undefined;
-
-  /* TEMP-DISABLED: location picker gated off pending geolocation fix — restore to re-enable
-  // Gate: the map never opens until the device grants location access and a
-  // precise GPS fix is captured. Denied/blocked → notify, stay on the card.
-  const handleSetOnMap = () => {
-    if (hasPin) {
-      setLocationPickerOpen(true);
-      return;
-    }
-    if (!("geolocation" in navigator)) {
-      const message =
-        "This device cannot share its location. Continue onboarding on a GPS-enabled device.";
-      setLocationError(message);
-      toast("Location Access Required", message, "error");
-      return;
-    }
-    setRequestingLocation(true);
-    setLocationError(null);
-
-    let settled = false;
-    const fail = (message: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(watchdog);
-      setRequestingLocation(false);
-      setLocationError(message);
-      toast("Location Access Required", message, "error");
-    };
-    const watchdog = setTimeout(
-      () =>
-        fail(
-          "Location request timed out or is blocked here. Allow location access and try again.",
-        ),
-      20000,
-    );
-
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(watchdog);
-        const { latitude, longitude, accuracy } = pos.coords;
-        setStoreLat(latitude);
-        setStoreLng(longitude);
-        setStoreAccuracy(Math.round(accuracy));
-        setLocationError(null);
-        setRequestingLocation(false);
-        setLocationPickerOpen(true);
-      },
-      (err) => {
-        fail(
-          err.code === err.PERMISSION_DENIED
-            ? "Location access was not allowed. Allow location access so we can capture your precise pickup coordinates."
-            : "Could not capture your location. Allow location access and try again.",
-        );
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
-    );
-  };
-  */
+  const hasPin = storeLat !== undefined && storeLng !== undefined;
 
   const {
     register,
@@ -257,32 +192,79 @@ export default function OnboardingPage() {
     }
   }, [user, reset]);
 
+  const country = resolveCountry(user?.countryCode);
+  const countryIso = country?.code ?? null;
+
+  // Stop listening for GPS if the vendor leaves the page mid-request.
+  useEffect(() => () => locationRequest.current?.abort(), []);
+
+  const handleShareLocation = async () => {
+    const request = new AbortController();
+    locationRequest.current?.abort();
+    locationRequest.current = request;
+    setRequestingLocation(true);
+    setLocationError(null);
+
+    try {
+      // The browser shows its own permission prompt here.
+      const fix = await captureDeviceLocation(request.signal);
+      const place = await reverseGeocode(fix.lat, fix.lng);
+      if (request.signal.aborted) return;
+
+      if (!place.address || !place.city || !place.state) {
+        throw new LocationError(
+          "We found your location but couldn't match it to an address. Please try again.",
+        );
+      }
+      if (countryIso && place.countryCode && place.countryCode !== countryIso) {
+        throw new LocationError(
+          `Your device is outside ${country?.name ?? "your registered country"}. Share your location from your shop or pick-up office.`,
+        );
+      }
+
+      setValue("address", place.address, { shouldValidate: true });
+      setValue("city", place.city, { shouldValidate: true });
+      setValue("state", place.state, { shouldValidate: true });
+      setStoreLat(fix.lat);
+      setStoreLng(fix.lng);
+      setStoreAccuracy(fix.accuracy);
+    } catch (err: unknown) {
+      if (request.signal.aborted) return;
+      if (!(err instanceof LocationError)) {
+        console.error("Address lookup failed", err);
+      }
+      const message =
+        err instanceof LocationError
+          ? err.message
+          : "We couldn't look up the address for your location. Check your connection and try again.";
+      setLocationError(message);
+      toast("Location Required", message, "error");
+    } finally {
+      if (locationRequest.current === request) setRequestingLocation(false);
+    }
+  };
+
   const next = async () => {
     const stepFields: (keyof OnboardingFormValues)[][] = [
       [], // Step 0: Welcome
       ["accountType"], // Step 1: Setup
       ["shopName", "companyName", "businessRegNumber", "description"], // Step 2: Shop Info
-      ["address", "city", "state"], // Step 3: Address
+      ["address", "city", "state", "suite"], // Step 3: Address
       ["idType", "idFile", "bizFile"], // Step 4: Identity
       ["agreedToTerms"], // Step 5: Review
     ];
+
+    if (step === 3 && !hasPin) {
+      const message = "Share your device location to continue.";
+      setLocationError(message);
+      toast("Location Required", message, "error");
+      return;
+    }
 
     const fieldsToValidate = stepFields[step];
     if (fieldsToValidate.length > 0) {
       const isValid = await trigger(fieldsToValidate);
       if (!isValid) return;
-    }
-
-    if (step === 3 && (storeLat === undefined || storeLng === undefined)) {
-      setLocationError(
-        "Store location is required — select your address from the suggestions so we can capture its coordinates.",
-      );
-      toast(
-        "Location Required",
-        "Select your address from the suggestions so we can capture its coordinates.",
-        "error",
-      );
-      return;
     }
 
     setDirection(1);
@@ -306,12 +288,10 @@ export default function OnboardingPage() {
       await next();
     } else {
       if (storeLat === undefined || storeLng === undefined) {
-        setLocationError(
-          "Store location is required — select your address from the suggestions so we can capture its coordinates.",
-        );
+        setLocationError("Share your device location to continue.");
         toast(
           "Location Required",
-          "Go back to the Address step and select your address from the suggestions.",
+          "Share your device location on the Address step to finish.",
           "error",
         );
         setDirection(-1);
@@ -402,20 +382,10 @@ export default function OnboardingPage() {
   };
 
   const currentStepData = STEPS[step];
+  const addressError =
+    errors.address?.message ?? errors.city?.message ?? errors.state?.message;
 
-  const country = resolveCountry(user?.countryCode);
-  const countryIso = country?.code ?? null;
   const idTypes = country?.code === "ZA" ? ZA_ID_TYPES : NG_ID_TYPES;
-  const { statePlaceholder, cityPlaceholder } =
-    country?.code === "ZA"
-      ? {
-          statePlaceholder: "e.g. Johannesburg",
-          cityPlaceholder: "e.g. Sandton",
-        }
-      : {
-          statePlaceholder: "e.g. Lagos",
-          cityPlaceholder: "e.g. Ikeja",
-        };
 
   return (
     <AuthPageContainer
@@ -724,147 +694,89 @@ export default function OnboardingPage() {
                     <MapPin size={22} className="text-gray-200" />
                   </div>
                   <p className="text-xs lg:text-sm text-gray-500 font-medium mb-6 lg:mb-8">
-                    Please provide your detailed street address.
+                    Do this while you are at your shop or pick-up office. Your
+                    address is filled in from your device&apos;s location.
                   </p>
-                  <div className="space-y-5 lg:space-y-6">
-                    <div>
-                      <GoogleAddressAutocomplete
-                        country={countryIso}
-                        value={formValues.address ?? ""}
-                        onChange={(v) =>
-                          setValue("address", v, { shouldValidate: true })
-                        }
-                        onPlaceSelected={(place) => {
-                          setValue("address", place.address, {
-                            shouldValidate: true,
-                          });
-                          setValue("city", place.city, {
-                            shouldValidate: true,
-                          });
-                          setValue("state", place.state, {
-                            shouldValidate: true,
-                          });
-                          setStoreLat(place.lat);
-                          setStoreLng(place.lng);
-                          setStoreAccuracy(null);
-                          setLocationError(null);
-                        }}
-                        onDirty={() => {
-                          setStoreLat(undefined);
-                          setStoreLng(undefined);
-                          setStoreAccuracy(null);
-                          setLocationError(null);
-                        }}
-                        onGeocodeFailed={() => {
-                          setLocationError(
-                            "Couldn't locate this address — choose a suggestion from the list or check the spelling.",
-                          );
-                        }}
-                        placeholder="Start typing your address..."
-                        required
-                        error={errors.address?.message}
-                      />
-                      {storeLat !== undefined && storeLng !== undefined ? (
-                        <p className="text-[10px] font-bold text-gold mt-2">
-                          Auto-located · {formatCoords(storeLat, storeLng)}
-                        </p>
-                      ) : (
-                        <p
-                          className={`text-[10px] font-bold mt-2 ${locationError ? "text-red-500" : "text-gray-400"}`}
+                  <div
+                    className={`rounded border-2 p-5 transition-all ${
+                      locationError
+                        ? "border-red-500 bg-red-50/50"
+                        : hasPin
+                          ? "border-black bg-gray-50/50"
+                          : "border-dashed border-gray-200 bg-white"
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div
+                          className={`w-10 h-10 rounded flex items-center justify-center shrink-0 ${
+                            locationError
+                              ? "bg-red-500 text-white"
+                              : hasPin
+                                ? "bg-black text-gold"
+                                : "bg-gray-100 text-gray-400"
+                          }`}
                         >
-                          {locationError ??
-                            "Location required — select your address from the suggestions."}
-                        </p>
-                      )}
+                          <MapPin size={18} />
+                        </div>
+                        <div className="min-w-0" aria-live="polite">
+                          <p className="text-sm font-bold text-black break-words">
+                            {hasPin
+                              ? formValues.address
+                              : requestingLocation
+                                ? "Finding your location…"
+                                : "Location not shared yet"}
+                          </p>
+                          {hasPin && (
+                            <>
+                              <p className="text-xs text-gray-500 font-medium mt-1">
+                                {formValues.city}, {formValues.state}
+                              </p>
+                              <p className="text-[10px] font-bold text-gold mt-2">
+                                {formatCoords(storeLat, storeLng)}
+                                {storeAccuracy !== null &&
+                                  ` · GPS ${formatAccuracy(storeAccuracy)}`}
+                              </p>
+                            </>
+                          )}
+                          {(locationError || addressError || !hasPin) && (
+                            <p
+                              className={`text-xs font-medium mt-1 ${locationError || addressError ? "text-red-500" : "text-gray-500"}`}
+                            >
+                              {locationError ??
+                                addressError ??
+                                "Tap the button, then choose Allow when your browser asks."}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={hasPin ? "outline" : "primary"}
+                        onClick={handleShareLocation}
+                        loading={requestingLocation}
+                        disabled={requestingLocation}
+                        className="px-6 text-[10px] uppercase font-black tracking-widest shrink-0"
+                      >
+                        {requestingLocation
+                          ? "Locating…"
+                          : hasPin
+                            ? "Update Location"
+                            : "Share My Location"}
+                      </Button>
                     </div>
-                    <div className="grid grid-cols-2 gap-4 lg:gap-5">
-                      <Input
-                        label="City"
-                        id="city"
-                        placeholder={cityPlaceholder}
-                        {...register("city")}
-                        error={errors.city?.message}
-                        required
-                        className="h-12 lg:h-14 rounded"
-                      />
-                      <Input
-                        label="State / Region"
-                        id="state"
-                        placeholder={statePlaceholder}
-                        {...register("state")}
-                        error={errors.state?.message}
-                        required
-                        className="h-12 lg:h-14 rounded"
-                      />
-                    </div>
+                  </div>
 
+                  <div className="mt-5 lg:mt-6">
                     <Input
-                      label="Suite / Unit"
+                      label="Shop / Unit Number (Optional)"
                       id="suite"
                       placeholder="e.g. Shop 2"
                       {...register("suite")}
                       error={errors.suite?.message}
                       className="h-12 lg:h-14 rounded w-full"
                     />
-
-                    {/* TEMP-DISABLED: pickup-location card gated off with location picker
-                    <div
-                      className={`rounded border-2 p-5 transition-all ${
-                        locationError
-                          ? "border-red-500 bg-red-50/50"
-                          : hasPin
-                            ? "border-black bg-gray-50/50"
-                            : "border-dashed border-gray-200 bg-white"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div
-                            className={`w-10 h-10 rounded flex items-center justify-center shrink-0 ${
-                              locationError
-                                ? "bg-red-500 text-white"
-                                : hasPin
-                                  ? "bg-black text-gold"
-                                  : "bg-gray-100 text-gray-400"
-                            }`}
-                          >
-                            <MapPin size={18} />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-black truncate">
-                              {hasPin
-                                ? formatCoords(storeLat, storeLng)
-                                : "No pickup pin set"}
-                            </p>
-                            <p className="text-[10px] font-bold uppercase tracking-widest text-gray-400">
-                              {locationError
-                                ? locationError
-                                : hasPin
-                                  ? storeAccuracy !== null
-                                    ? `GPS ${formatAccuracy(storeAccuracy)}`
-                                    : "Pin placed manually"
-                                  : "Required — we use this to find your store"}
-                            </p>
-                          </div>
-                        </div>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={hasPin ? "outline" : "primary"}
-                          onClick={handleSetOnMap}
-                          loading={requestingLocation}
-                          disabled={requestingLocation}
-                          className="px-6 text-[10px] uppercase font-black tracking-widest shrink-0"
-                        >
-                          {requestingLocation
-                            ? "Locating…"
-                            : hasPin
-                              ? "Edit Pin"
-                              : "Set on Map"}
-                        </Button>
-                      </div>
-                    </div>
-                    */}
                   </div>
                 </div>
               </div>
@@ -1118,28 +1030,6 @@ export default function OnboardingPage() {
           </motion.div>
         </AnimatePresence>
       </form>
-
-      {/* TEMP-DISABLED: location picker gated off pending geolocation fix — restore to re-enable
-      {locationPickerOpen && (
-        <LocationPicker
-          onClose={() => setLocationPickerOpen(false)}
-          onConfirm={(lat, lng, accuracy) => {
-            setStoreLat(lat);
-            setStoreLng(lng);
-            setStoreAccuracy(accuracy ?? null);
-            setLocationError(null);
-          }}
-          onClear={() => {
-            setStoreLat(undefined);
-            setStoreLng(undefined);
-            setStoreAccuracy(null);
-          }}
-          initialLat={storeLat}
-          initialLng={storeLng}
-          initialAccuracy={storeAccuracy}
-        />
-      )}
-      */}
     </AuthPageContainer>
   );
 }

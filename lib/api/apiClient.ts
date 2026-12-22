@@ -19,7 +19,7 @@ import {
 // ─── Base URL ─────────────────────────────────────────────────────────────────
 
 export const BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://api.saxrapid.com";
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "https://saxrapid.up.railway.app/api";
 
 // ─── Token Storage Helpers ────────────────────────────────────────────────────
 
